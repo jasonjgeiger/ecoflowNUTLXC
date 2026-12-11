@@ -1,31 +1,24 @@
 # EcoFlow NUT for Proxmox VE
 
-This project creates a privileged Debian LXC on an x86-64 Proxmox node. An EcoFlow USB HID driver supplies telemetry to Network UPS Tools (NUT); [PVE-UPS](https://github.com/ffind-dev/pve-ups) reads it and can request a node shutdown through the Proxmox API. The guest does not run `upsmon`. **Proxmox VE 8.2.4 is a lab target, not a verified production deployment.** In particular, address the root-agent ownership issue below before trusting the appliance with a real shutdown token.
+Install the EcoFlow USB driver, NUT server and PVE-UPS dashboard together in one container. No separate PVE-UPS install is needed.
 
-## Install on a test node
+## Install on Proxmox
 
-1. The target is an **EcoFlow DELTA 3 Plus**. Its [user manual](https://www.ecoflow.ie/wp-content/uploads/2025/03/EcoFlow-DELTA-3-Plus-Portable-Power-Station-User-Manual.pdf) describes wired UPS communication with a PC or NAS using a USB 2.0 data cable via USB-C. Before creating a container, run `lsusb` on the Proxmox host with the USB data cable disconnected, then again with it connected. Check the ID of the new entry. If nothing appears, check the cable and port. If the ID differs from `3746:ffff`, stop here: the launcher, driver startup check and NUT configuration all expect that exact ID. A match means the scripts will look for the right device, not that the driver can read it.
-
-   Use a disposable CT on that node with template and container storage, outbound HTTPS, DNS, and a management-network IPv4 address. Defaults are 1 vCPU, 1 GiB RAM and 6 GiB disk. From the **host** shell as root, check:
-
-   ```sh
-   pveversion -v
-   uname -m                         # x86_64
-   lsusb -d 3746:ffff               # install usbutils if lsusb is unavailable
-   pvesm status
-   pveam update
-   pveam available --section system | grep debian-12-standard
-   ```
-
-2. Copy this **whole project directory** to the node. The host launcher uses community-scripts to run the sibling `install/` script inside the CT; do not run the guest installer directly on the host. From the project root:
+1. Connect the DELTA 3 Plus to your x86-64 Proxmox node with a **USB-C data cable**. In the Proxmox web UI, select **your node → Shell**. Run the following as `root` on the **host**, not inside a VM or container.
+2. Download this repo and start the installer:
 
    ```sh
+   git clone --branch validation --single-branch https://github.com/jasonjgeiger/ecoflowNUTLXC.git &&
+   cd ecoflowNUTLXC &&
    COMMUNITY_SCRIPTS_ROOT="$PWD" var_version=12 bash ct/ecoflow-nut.sh
    ```
 
-   Verify the displayed settings before creation: Debian **12** (the script defaults to **13**), **privileged**, unused CT ID, correct storage and network bridge. Use the generated NUT password. The launcher normally downloads helper code from `main` and the installer fetches the latest PVE-UPS release; review those inputs before running as root. The CT gets the entire host USB bus, not just the UPS. Use an isolated management network; deny untrusted access to TCP 8080 (HTTP UI), 3493 and 3496 (NUT).
+   If `git` is missing, run `apt update && apt install -y git`, then retry. At the prompts, confirm **Debian 12**, a **privileged** container, and your storage and network bridge. If the installer warns that USB device `3746:ffff` is missing, check the cable and USB ID before relying on any readings.
+3. Open the **`http://<container-IP>:8080`** address printed by the installer. Set a dashboard password and check that `nutdev1` shows the DELTA's battery charge. **Leave dry-run on.** This setup has not been tested end to end on Proxmox 8.2.4 with a DELTA 3 Plus; see the [assessment](#validation-assessment) before giving it a shutdown token.
 
-3. Check the running appliance from the host, replacing `123` with the created CT ID. `lsusb` alone is not proof that the driver can claim the device.
+## Check the installation
+
+From the host, replace `123` with the new container ID. `lsusb` confirms the USB device is visible; `upsc` confirms NUT can actually read it.
 
    ```sh
    CTID=123
@@ -37,7 +30,18 @@ This project creates a privileged Debian LXC on an x86-64 Proxmox node. An EcoFl
 
    Expect three `active` results and fresh `ups.status` and battery telemetry. If the driver or server is inactive, inspect `pct exec "$CTID" -- journalctl -b -u nut-ecoflow-driver -u nut-ecoflow-server`. Once USB is available, start both services explicitly and repeat the query. If the device is missing, verify the host ID, cable, CT bind mount and device permissions first.
 
-4. Open `http://<CT-IP>:8080` over a trusted connection, set the UI password, and confirm the source is `nutdev1` at `127.0.0.1:3493`. NUT credentials are in `/root/ecoflow-nut.creds` **inside the CT**; do not publish them. Keep **dry-run enabled**. For later managed shutdown, PVE-UPS documents a dedicated API token with `Sys.PowerMgmt` scoped to the intended node; do not use a root token.
+The dashboard's NUT source is `nutdev1` at `127.0.0.1:3493`. NUT credentials are in `/root/ecoflow-nut.creds` **inside the CT**; do not publish them. For later managed shutdown, PVE-UPS documents a dedicated API token with `Sys.PowerMgmt` scoped to the intended node; do not use a root token.
+
+## How this uses the Community Scripts PVE-UPS installer
+
+The [Community Scripts PVE-UPS appliance](https://community-scripts.org/scripts/pve-ups) **consumes** an existing NUT server; its install command does not create one for the DELTA. Choose one installation path:
+
+| | PVE-UPS with an existing NUT server | This project with a USB-attached DELTA |
+|---|---|---|
+| Install on the Proxmox host | Use the install command on the PVE-UPS page. The default CT is unprivileged, with 1 vCPU, 512 MiB RAM and 4 GiB disk. | Follow the steps above **instead**. They create one privileged CT with the driver, NUT server and PVE-UPS. Do not run both launchers for this layout. |
+| First-access wizard on port 8080 | Choose NUT, enter the reachable **NUT server's address**, port 3493 and the UPS name. `127.0.0.1` would refer to the PVE-UPS CT itself. | The installer seeds `nutdev1` at `127.0.0.1:3493`, leaves the wizard incomplete and enables dry-run. Confirm the readings before configuring shutdown. |
+
+Compared against the upstream [host launcher](https://github.com/community-scripts/ProxmoxVE/blob/d3e475ea0a7625210667b6c3d17bf00e51b06f4b/ct/pve-ups.sh) and [guest installer](https://github.com/community-scripts/ProxmoxVE/blob/d3e475ea0a7625210667b6c3d17bf00e51b06f4b/install/pve-ups-install.sh): this project uses the same `start` / `build_container` / `description` lifecycle, release helper, `uv` environment and four upstream PVE-UPS systemd units. The update routine refreshes the PVE-UPS application and units, **not** the EcoFlow driver. These steps are maintained locally rather than calling the upstream installer, so changes to the Community Scripts recipe do not automatically carry over. The generated NUT source fields match the [PVE-UPS v4.5.1 configuration model](https://github.com/ffind-dev/pve-ups/blob/v4.5.1/app/config.py).
 
 ## Validation assessment
 
